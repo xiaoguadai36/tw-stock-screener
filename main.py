@@ -7,11 +7,13 @@ import feedparser
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from datetime import datetime, timedelta
+from datetime import datetime
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from email.mime.application import MIMEApplication
 from urllib.parse import quote
 from google import genai
+from weasyprint import HTML
 
 # ================= 設定區（從 GitHub Secrets 讀取） =================
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -19,19 +21,55 @@ GMAIL_USER = os.environ.get("GMAIL_USER", "").strip()
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
 RECIPIENT_EMAIL = os.environ.get("RECIPIENT_EMAIL", GMAIL_USER).strip()
 
-# 更新為最新可用的 Gemini 模型輪替
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-# ================= 1. 抓取 TWSE / TPEx 官方當日資料 =================
+# ================= 0. 抓取大盤加權指數 (^TWII) 位階 =================
+def fetch_taiex_status():
+    try:
+        df = yf.Ticker("^TWII").history(period="3mo")
+        if df is not None and len(df) >= 22:
+            close = df["Close"]
+            curr = float(close.iloc[-1])
+            prev = float(close.iloc[-2])
+            ma20 = float(close.rolling(20).mean().iloc[-1])
+            chg = curr - prev
+            chg_pct = (chg / prev) * 100
+            diff_ma20 = curr - ma20
+            status = "站上月線（多方格局）" if curr >= ma20 else "跌破月線（震盪偏空）"
+            return {
+                "close": round(curr, 2),
+                "chg": round(chg, 2),
+                "chg_pct": round(chg_pct, 2),
+                "ma20": round(ma20, 2),
+                "diff_ma20": round(diff_ma20, 2),
+                "status": status,
+                "above_ma20": curr >= ma20,
+            }
+    except Exception as e:
+        print(f"大盤指數抓取失敗: {e}")
+    return None
+
+# ================= 1. 抓取 TWSE / TPEx 官方當日資料（含重試機制） =================
+def get_json_with_retry(url, retries=3, timeout=35):
+    for i in range(retries):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=timeout)
+            if r.status_code == 200:
+                return r.json()
+        except Exception as e:
+            print(f"連線 {url} 第 {i+1} 次失敗: {e}")
+            time.sleep(2)
+    return None
+
 def fetch_twse_daily():
-    """抓取上市股票當日收盤價與三大法人"""
     url_price = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
     url_inst = "https://www.twse.com.tw/rwd/zh/fund/T86?response=json&selectType=ALLBUT0999"
-    
     stocks = {}
-    try:
-        r = requests.get(url_price, timeout=30)
-        for item in r.json():
+
+    data_price = get_json_with_retry(url_price)
+    if data_price:
+        for item in data_price:
             code = item.get("Code", "").strip()
             name = item.get("Name", "").strip()
             if len(code) != 4 or not code.isdigit():
@@ -46,22 +84,19 @@ def fetch_twse_daily():
                 stocks[code] = {
                     "code": code,
                     "name": name,
-                    "market": "TWSE",
+                    "market": "上市",
                     "yf_ticker": f"{code}.TW",
                     "close": close_p,
                     "vol_lots": vol_shares / 1000.0,
                     "turnover": turnover,
-                    "foreign_net": 0,
-                    "trust_net": 0,
-                    "inst_net": 0,
+                    "foreign_net": 0.0,
+                    "trust_net": 0.0,
+                    "inst_net": 0.0,
                 }
-    except Exception as e:
-        print(f"TWSE 股價抓取失敗: {e}")
 
-    try:
-        r_inst = requests.get(url_inst, timeout=30)
-        data = r_inst.json().get("data", [])
-        for row in data:
+    data_inst = get_json_with_retry(url_inst)
+    if data_inst and "data" in data_inst:
+        for row in data_inst.get("data", []):
             code = str(row[0]).strip()
             if code in stocks:
                 try:
@@ -73,19 +108,14 @@ def fetch_twse_daily():
                     stocks[code]["inst_net"] = round(total, 1)
                 except Exception:
                     pass
-    except Exception as e:
-        print(f"TWSE 三大法人抓取失敗: {e}")
-
     return stocks
 
-
 def fetch_tpex_daily():
-    """抓取上櫃股票當日收盤價與三大法人"""
     url_price = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
     stocks = {}
-    try:
-        r = requests.get(url_price, timeout=30)
-        for item in r.json():
+    data_price = get_json_with_retry(url_price, retries=3, timeout=40)
+    if data_price:
+        for item in data_price:
             code = item.get("SecuritiesCompanyCode", "").strip()
             name = item.get("CompanyName", "").strip()
             if len(code) != 4 or not code.isdigit():
@@ -100,20 +130,18 @@ def fetch_tpex_daily():
                 stocks[code] = {
                     "code": code,
                     "name": name,
-                    "market": "TPEx",
+                    "market": "上櫃",
                     "yf_ticker": f"{code}.TWO",
                     "close": close_p,
                     "vol_lots": vol_shares / 1000.0,
                     "turnover": turnover,
-                    "foreign_net": 0,
-                    "trust_net": 0,
-                    "inst_net": 0,
+                    "foreign_net": 0.0,
+                    "trust_net": 0.0,
+                    "inst_net": 0.0,
                 }
-    except Exception as e:
-        print(f"TPEx 股價抓取失敗: {e}")
-
+    else:
+        print("TPEx 股價三次重試皆失敗，本次僅掃描上市股。")
     return stocks
-
 
 # ================= 2. 技術面、籌碼比與風報比計算 =================
 def analyze_stock(info):
@@ -155,7 +183,7 @@ def analyze_stock(info):
         if bias20 >= 15 or bias60 >= 30:
             return None
 
-        # --- 籌碼面初步評分 ---
+        # --- 籌碼面評分 ---
         inst_net = info["inst_net"]
         trust_net = info["trust_net"]
         foreign_net = info["foreign_net"]
@@ -176,8 +204,19 @@ def analyze_stock(info):
             chip_score += 10
         elif trust_net > 0:
             chip_score += 5
-        if trust_net > 0 and foreign_net < 0 and inst_net < 0:
-            chip_score = max(0, chip_score - 5)
+
+        # 辨識土洋狀態
+        if trust_net > 0 and foreign_net > 0:
+            chip_tag = "土洋同買"
+            chip_score += 5
+        elif trust_net > 0 and foreign_net < 0:
+            chip_tag = "投買外賣"
+            if inst_net < 0:
+                chip_score = max(0, chip_score - 5)
+        elif foreign_net > 0 and trust_net <= 0:
+            chip_tag = "外資主導"
+        else:
+            chip_tag = "籌碼中性"
 
         chip_score = min(40, chip_score)
 
@@ -201,17 +240,17 @@ def analyze_stock(info):
 
         if curr_vol > vol_ma5 * 1.5 and (curr_close > high_20d or (curr_close >= bb_upper and bb_width > prev_bb_width)) and bias20 < 10:
             tech_score += 15
-            pattern_label = "🚀 突破發動（小哥布林開口）"
+            pattern_label = "突破發動（布林開口）"
         elif curr_vol < vol_ma5 and (curr_low <= ma10 * 1.01 or curr_low <= ma20 * 1.02) and curr_close >= curr_open and curr_close > ma20:
             tech_score += 15
-            pattern_label = "🛡️ 強勢回測（均線支撐）"
+            pattern_label = "強勢回測（均線支撐）"
 
         if 0 <= bias20 <= 6:
             tech_score += 5
         elif 6 < bias20 <= 10:
             tech_score += 3
 
-        # --- 防守價、前高停利價與風報比 > 2 計算 ---
+        # --- 防守價、前高停利價與風報比 >= 2 硬篩選 ---
         if "突破" in pattern_label:
             stop_loss = round(min(curr_low, ma10), 2)
         else:
@@ -222,14 +261,18 @@ def analyze_stock(info):
         high_60d = float(high.iloc[-61:-1].max())
         if high_60d > curr_close * 1.03:
             target_price = round(high_60d, 2)
-            target_note = "近60日前高壓力"
+            target_note = "近60日前高"
         else:
             target_price = round(curr_close * 1.15, 2)
-            target_note = "創高波段目標(+15%)"
+            target_note = "創高目標(+15%)"
 
         risk = curr_close - stop_loss
         reward = target_price - curr_close
         rr_ratio = round(reward / risk, 2) if risk > 0 else 0
+
+        # 強制排除風報比小於 2 的標的
+        if rr_ratio < 2.0:
+            return None
 
         base_score = chip_score + tech_score
 
@@ -238,13 +281,12 @@ def analyze_stock(info):
             "close": round(curr_close, 2),
             "vol_lots": round(curr_vol, 0),
             "vol_ma5": round(vol_ma5, 0),
-            "ma5": round(ma5, 2),
-            "ma10": round(ma10, 2),
             "ma20": round(ma20, 2),
             "bias20": round(bias20, 2),
             "ma20_slope": round(ma20_slope, 2),
             "inst_ratio": round(inst_ratio, 1),
             "trust_ratio": round(trust_ratio, 1),
+            "chip_tag": chip_tag,
             "chip_score": chip_score,
             "tech_score": tech_score,
             "base_score": base_score,
@@ -257,18 +299,15 @@ def analyze_stock(info):
     except Exception:
         return None
 
-
 # ================= 3. 抓取 Google News RSS 與 Gemini API 評分 =================
 def fetch_news_titles(stock_name, stock_code):
     query = quote(f"{stock_code} {stock_name}")
     url = f"https://news.google.com/rss/search?q={query}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
     try:
         feed = feedparser.parse(url)
-        titles = [entry.title for entry in feed.entries[:5]]
-        return titles
+        return [entry.title for entry in feed.entries[:5]]
     except Exception:
         return []
-
 
 def score_news_with_gemini(candidates):
     if not GEMINI_API_KEY:
@@ -285,6 +324,7 @@ def score_news_with_gemini(candidates):
             "code": c["code"],
             "name": c["name"],
             "pattern": c["pattern"],
+            "chip_tag": c["chip_tag"],
             "inst_net": c["inst_net"],
             "news": titles
         })
@@ -325,99 +365,129 @@ def score_news_with_gemini(candidates):
         c["news_summary"] = "AI 分析暫時忙碌，採預設中性評分。"
     return candidates
 
-
-# ================= 4. 產生 HTML 日報並寄出 Gmail =================
-def build_html_report(top10, total_passed, market_warning):
+# ================= 4. 產生 HTML 與 PDF 日報 =================
+def build_html_report(top10, total_passed, taiex, market_warning, for_pdf=False):
     today_str = datetime.now().strftime("%Y-%m-%d")
     rows_html = ""
     for i, s in enumerate(top10, 1):
         cmoney_url = f"https://www.cmoney.tw/finance/f00025.aspx?s={s['code']}"
-        rr_badge = f"<span style='color:#0a7d33;font-weight:bold;'>{s['rr_ratio']} ✅</span>" if s["rr_ratio"] >= 2 else f"<span style='color:#c0392b;'>{s['rr_ratio']} ⚠️</span>"
+        tag_color = "#0a7d33" if s["chip_tag"] == "土洋同買" else ("#b45309" if s["chip_tag"] == "投買外賣" else "#475569")
         rows_html += f"""
-        <tr style="border-bottom:1px solid #e0e0e0;">
-            <td style="padding:10px;text-align:center;font-weight:bold;">{i}</td>
-            <td style="padding:10px;">
-                <a href="{cmoney_url}" target="_blank" style="color:#1a73e8;text-decoration:none;font-weight:bold;">
+        <tr style="border-bottom:1px solid #e5e7eb;">
+            <td style="padding:10px 6px;text-align:center;font-weight:bold;">{i}</td>
+            <td style="padding:10px 8px;">
+                <a href="{cmoney_url}" target="_blank" style="color:#1a73e8;text-decoration:none;font-weight:bold;font-size:13px;">
                     {s['code']} {s['name']}
-                </a><br>
-                <span style="font-size:12px;color:#555;">{s['pattern']}</span>
+                </a>
+                <span style="font-size:10px;color:#666;">[{s['market']}]</span><br>
+                <span style="font-size:11px;color:#444;">{s['pattern']}</span>
             </td>
-            <td style="padding:10px;text-align:center;font-weight:bold;color:#d35400;">{s['total_score']} 分</td>
-            <td style="padding:10px;font-size:13px;">
+            <td style="padding:10px 6px;text-align:center;font-weight:bold;color:#c2410c;font-size:14px;">{s['total_score']} 分</td>
+            <td style="padding:10px 8px;font-size:11.5px;line-height:1.5;">
                 現價: <b>{s['close']}</b><br>
-                防守價: <b>{s['stop_loss']}</b><br>
-                停利參考: <b>{s['target_price']}</b><br>
-                <span style="font-size:11px;color:#777;">({s['target_note']})</span>
+                防守: <b>{s['stop_loss']}</b><br>
+                停利: <b>{s['target_price']}</b><br>
+                <span style="font-size:10px;color:#666;">({s['target_note']})</span>
             </td>
-            <td style="padding:10px;text-align:center;">{rr_badge}</td>
-            <td style="padding:10px;font-size:12px;">
+            <td style="padding:10px 6px;text-align:center;font-weight:bold;color:#0a7d33;">{s['rr_ratio']}</td>
+            <td style="padding:10px 8px;font-size:11.5px;line-height:1.5;">
+                <span style="color:{tag_color};font-weight:bold;">[{s['chip_tag']}]</span><br>
                 三大法人: <b>{s['inst_net']}</b> 張 ({s['inst_ratio']}%)<br>
-                投信: <b>{s['trust_net']}</b> 張<br>
+                投信: <b>{s['trust_net']}</b> 張 / 外資: <b>{s['foreign_net']}</b> 張<br>
                 月線乖離: {s['bias20']}%
             </td>
-            <td style="padding:10px;font-size:12px;color:#333;">{s['news_summary']}</td>
+            <td style="padding:10px 8px;font-size:11.5px;color:#333;line-height:1.45;">{s['news_summary']}</td>
         </tr>
+        """
+
+    taiex_html = ""
+    if taiex:
+        sign = "+" if taiex["chg"] >= 0 else ""
+        t_color = "#0a7d33" if taiex["above_ma20"] else "#c0392b"
+        taiex_html = f"""
+        <div style="background:#fff3e6;border-left:5px solid #f59e0b;padding:10px 14px;margin-bottom:14px;font-size:12.5px;">
+            <b>大盤溫度計（加權指數）</b>：收盤 <b>{taiex['close']}</b>（{sign}{taiex['chg']} / {sign}{taiex['chg_pct']}%）
+            ｜ 20MA 月線：<b>{taiex['ma20']}</b>
+            ｜ 位階：<span style="color:{t_color};font-weight:bold;">{taiex['status']}</span>
+            ｜ 合格且風報比≥2：<b>{total_passed}</b> 檔
+        </div>
         """
 
     warning_html = ""
     if market_warning:
         warning_html = f"""
-        <div style="background:#fff3cd;border-left:5px solid #ffc107;padding:12px;margin-bottom:16px;font-size:14px;">
+        <div style="background:#fee2e2;border-left:5px solid #dc2626;padding:10px 14px;margin-bottom:14px;font-size:12.5px;color:#991b1b;">
             <b>{market_warning}</b>
         </div>
         """
 
+    page_css = "@page { size: A4 landscape; margin: 12mm; }" if for_pdf else ""
+    body_font = "font-family:'Noto Sans CJK TC','Microsoft JhengHei',Arial,sans-serif;"
+
     return f"""
     <html>
-    <body style="font-family:Arial,Microsoft JhengHei,sans-serif;color:#222;line-height:1.5;">
-        <h2 style="color:#1a73e8;border-bottom:2px solid #1a73e8;padding-bottom:6px;">
-            📈 每日台股波段 Top 10 觀察清單 ({today_str})
+    <head>
+        <meta charset="utf-8">
+        <style>
+            {page_css}
+            body {{ {body_font} color:#222; line-height:1.45; margin:0; }}
+            table {{ width:100%; border-collapse:collapse; font-size:12px; }}
+            th {{ background:#ffedd5; color:#7c2d12; padding:8px 6px; border-bottom:2px solid #fdba74; text-align:left; }}
+        </style>
+    </head>
+    <body>
+        <h2 style="background:#ffedd5;color:#9a3412;padding:10px 14px;border-left:6px solid #ea580c;margin:0 0 12px 0;font-size:18px;">
+            每日台股波段 Top 10 觀察清單 ({today_str})
         </h2>
-        <p style="font-size:13px;color:#555;">
-            今日通過第一層多頭防雷門檻（站上 20MA、流動性合格、乖離未過熱）共 <b>{total_passed}</b> 檔。點擊股票名稱可直接跳轉<b>籌碼 K 線</b>檢視線圖與分點。
-        </p>
+        {taiex_html}
         {warning_html}
-        <table style="width:100%;border-collapse:collapse;font-size:14px;">
+        <p style="font-size:11.5px;color:#555;margin:0 0 10px 0;">
+            篩選條件：站上 20MA、流動性合格、乖離未過熱，且<b>強制排除預估風報比 &lt; 2.0</b> 之標的。點擊藍色股票名稱可直接跳轉籌碼 K 線檢視分點與線圖。
+        </p>
+        <table>
             <thead>
-                <tr style="background:#f1f5f9;border-bottom:2px solid #cbd5e1;">
-                    <th style="padding:8px;">排名</th>
-                    <th style="padding:8px;text-align:left;">股票 / 型態</th>
-                    <th style="padding:8px;">總分</th>
-                    <th style="padding:8px;text-align:left;">關鍵價位參考</th>
-                    <th style="padding:8px;">風報比</th>
-                    <th style="padding:8px;text-align:left;">籌碼與均線</th>
-                    <th style="padding:8px;text-align:left;">AI 消息面摘要</th>
+                <tr>
+                    <th style="text-align:center;width:4%;">排名</th>
+                    <th style="width:15%;">股票 / 型態</th>
+                    <th style="text-align:center;width:6%;">總分</th>
+                    <th style="width:13%;">關鍵價位參考</th>
+                    <th style="text-align:center;width:6%;">風報比</th>
+                    <th style="width:24%;">籌碼（法人／投信／外資）與均線</th>
+                    <th style="width:32%;">AI 消息面與風險摘要</th>
                 </tr>
             </thead>
             <tbody>
                 {rows_html}
             </tbody>
         </table>
-        <p style="font-size:12px;color:#888;margin-top:16px;">
+        <p style="font-size:10.5px;color:#777;margin-top:14px;">
             ※ 本報告為自動化量化篩選工具產出，僅供個人研究參考，不構成任何投資建議。進場前請務必確認盤勢與自身停損紀律。
         </p>
     </body>
     </html>
     """
 
-
-def send_email(subject, html_body):
-    msg = MIMEMultipart("alternative")
+def send_email_with_pdf(subject, html_body, pdf_bytes, pdf_filename):
+    msg = MIMEMultipart("mixed")
     msg["Subject"] = subject
     msg["From"] = GMAIL_USER
     msg["To"] = RECIPIENT_EMAIL
+
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-    # 改用 STARTTLS (587) 提升與 Gmail 連線穩定度
+    pdf_part = MIMEApplication(pdf_bytes, _subtype="pdf")
+    pdf_part.add_header("Content-Disposition", "attachment", filename=pdf_filename)
+    msg.attach(pdf_part)
+
     with smtplib.SMTP("smtp.gmail.com", 587) as server:
         server.starttls()
         server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
         server.sendmail(GMAIL_USER, RECIPIENT_EMAIL, msg.as_string())
-    print("Email 寄送成功！")
-
+    print("Email 與 PDF 附件寄送成功！")
 
 def main():
-    print("開始抓取 TWSE 與 TPEx 當日收盤與法人資料...")
+    print("開始抓取大盤加權指數與上市櫃資料...")
+    taiex = fetch_taiex_status()
     stocks = fetch_twse_daily()
     tpex_stocks = fetch_tpex_daily()
     stocks.update(tpex_stocks)
@@ -427,22 +497,22 @@ def main():
         stocks.values(),
         key=lambda x: (x["inst_net"] > 0, x["turnover"]),
         reverse=True
-    )[:250]
+    )[:280]
 
     passed = []
     for idx, info in enumerate(sorted_initial):
         res = analyze_stock(info)
         if res:
             passed.append(res)
-        if (idx + 1) % 50 == 0:
-            print(f"已掃描 {idx + 1}/{len(sorted_initial)} 檔，目前合格 {len(passed)} 檔")
+        if (idx + 1) % 70 == 0:
+            print(f"已掃描 {idx + 1}/{len(sorted_initial)} 檔，合格且風報比≥2 共 {len(passed)} 檔")
 
     total_passed = len(passed)
-    print(f"第一層合格總數: {total_passed} 檔")
+    print(f"第一層＋風報比≥2 合格總數: {total_passed} 檔")
 
     market_warning = ""
     if total_passed < 15:
-        market_warning = "⚠️ 今日符合多頭條件的股票極少，代表盤勢偏弱，建議提高現金比重、多看少做！"
+        market_warning = "⚠️ 今日符合多頭且風報比 ≥ 2 的股票偏少，建議提高現金比重、多看少做！"
 
     passed.sort(key=lambda x: x["base_score"], reverse=True)
     candidates = passed[:20]
@@ -454,10 +524,14 @@ def main():
         candidates.sort(key=lambda x: (x["total_score"], x["rr_ratio"]), reverse=True)
 
     top10 = candidates[:10]
-    html = build_html_report(top10, total_passed, market_warning)
     today_str = datetime.now().strftime("%Y-%m-%d")
-    send_email(f"📈 台股波段 Top 10 觀察清單 ({today_str})", html)
 
+    email_html = build_html_report(top10, total_passed, taiex, market_warning, for_pdf=False)
+    pdf_html = build_html_report(top10, total_passed, taiex, market_warning, for_pdf=True)
+    pdf_bytes = HTML(string=pdf_html).write_pdf()
+    pdf_filename = f"TW_Stock_Top10_{today_str}.pdf"
+
+    send_email_with_pdf(f"📈 台股波段 Top 10 觀察清單 ({today_str})", email_html, pdf_bytes, pdf_filename)
 
 if __name__ == "__main__":
     main()
