@@ -1,0 +1,7 @@
+Plaintext
+requests
+pandas
+numpy
+yfinance
+feedparser
+google-genai
