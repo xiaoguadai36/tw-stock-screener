@@ -35,14 +35,12 @@ def fetch_taiex_status():
             ma20 = float(close.rolling(20).mean().iloc[-1])
             chg = curr - prev
             chg_pct = (chg / prev) * 100
-            diff_ma20 = curr - ma20
             status = "站上月線（多方格局）" if curr >= ma20 else "跌破月線（震盪偏空）"
             return {
                 "close": round(curr, 2),
                 "chg": round(chg, 2),
                 "chg_pct": round(chg_pct, 2),
                 "ma20": round(ma20, 2),
-                "diff_ma20": round(diff_ma20, 2),
                 "status": status,
                 "above_ma20": curr >= ma20,
             }
@@ -143,7 +141,7 @@ def fetch_tpex_daily():
         print("TPEx 股價三次重試皆失敗，本次僅掃描上市股。")
     return stocks
 
-# ================= 2. 技術面、籌碼比與風報比計算 =================
+# ================= 2. 籌碼面(40)、技術面(30)、風報比與「過關條件明細」 =================
 def analyze_stock(info):
     ticker = info["yf_ticker"]
     try:
@@ -183,7 +181,12 @@ def analyze_stock(info):
         if bias20 >= 15 or bias60 >= 30:
             return None
 
-        # --- 籌碼面評分 ---
+        criteria_list = [
+            f"站上20MA({round(ma20, 1)})、5日均量{round(vol_ma5)}張",
+            f"乖離20MA {round(bias20, 1)}% / 60MA {round(bias60, 1)}% 未過熱"
+        ]
+
+        # --- 籌碼面評分（滿分 40） ---
         inst_net = info["inst_net"]
         trust_net = info["trust_net"]
         foreign_net = info["foreign_net"]
@@ -193,26 +196,33 @@ def analyze_stock(info):
         chip_score = 0
         if inst_ratio >= 15:
             chip_score += 25
+            criteria_list.append(f"法人買超佔量{round(inst_ratio, 1)}% (+25)")
         elif inst_ratio >= 10:
             chip_score += 20
+            criteria_list.append(f"法人買超佔量{round(inst_ratio, 1)}% (+20)")
         elif inst_ratio >= 5:
             chip_score += 12
+            criteria_list.append(f"法人買超佔量{round(inst_ratio, 1)}% (+12)")
         elif inst_ratio > 0:
             chip_score += 5
+            criteria_list.append(f"法人買超佔量{round(inst_ratio, 1)}% (+5)")
 
         if trust_net > 0 and trust_ratio >= 5:
             chip_score += 10
+            criteria_list.append(f"投信買超佔量{round(trust_ratio, 1)}% (+10)")
         elif trust_net > 0:
             chip_score += 5
+            criteria_list.append(f"投信買超{round(trust_net, 1)}張 (+5)")
 
-        # 辨識土洋狀態
         if trust_net > 0 and foreign_net > 0:
             chip_tag = "土洋同買"
             chip_score += 5
+            criteria_list.append("土洋同買 (+5)")
         elif trust_net > 0 and foreign_net < 0:
             chip_tag = "投買外賣"
             if inst_net < 0:
                 chip_score = max(0, chip_score - 5)
+                criteria_list.append("三大法人合計賣超 (-5)")
         elif foreign_net > 0 and trust_net <= 0:
             chip_tag = "外資主導"
         else:
@@ -220,13 +230,15 @@ def analyze_stock(info):
 
         chip_score = min(40, chip_score)
 
-        # --- 技術面評分 ---
+        # --- 技術面評分（滿分 30） ---
         tech_score = 0
         ma20_slope = (ma20 - ma20_prev5) / ma20_prev5 * 100
         if ma5 > ma10 > ma20:
             tech_score += 5
+            criteria_list.append("均線多頭5>10>20MA (+5)")
         if ma20_slope > 1.0:
             tech_score += 5
+            criteria_list.append(f"20MA斜率+{round(ma20_slope, 1)}% (+5)")
 
         std20 = float(close.rolling(20).std().iloc[-1])
         bb_upper = ma20 + 2 * std20
@@ -241,14 +253,20 @@ def analyze_stock(info):
         if curr_vol > vol_ma5 * 1.5 and (curr_close > high_20d or (curr_close >= bb_upper and bb_width > prev_bb_width)) and bias20 < 10:
             tech_score += 15
             pattern_label = "突破發動（布林開口）"
+            criteria_list.append("量增突破20日高/布林上軌 (+15)")
         elif curr_vol < vol_ma5 and (curr_low <= ma10 * 1.01 or curr_low <= ma20 * 1.02) and curr_close >= curr_open and curr_close > ma20:
             tech_score += 15
             pattern_label = "強勢回測（均線支撐）"
+            criteria_list.append("量縮回測均線收紅 (+15)")
 
         if 0 <= bias20 <= 6:
             tech_score += 5
+            criteria_list.append("月線乖離0~6% (+5)")
         elif 6 < bias20 <= 10:
             tech_score += 3
+            criteria_list.append("月線乖離6~10% (+3)")
+
+        tech_score = min(30, tech_score)
 
         # --- 防守價、前高停利價與風報比 >= 2 硬篩選 ---
         if "突破" in pattern_label:
@@ -270,10 +288,10 @@ def analyze_stock(info):
         reward = target_price - curr_close
         rr_ratio = round(reward / risk, 2) if risk > 0 else 0
 
-        # 強制排除風報比小於 2 的標的
         if rr_ratio < 2.0:
             return None
 
+        criteria_list.append(f"風報比 {rr_ratio} ≥ 2.0")
         base_score = chip_score + tech_score
 
         return {
@@ -289,31 +307,68 @@ def analyze_stock(info):
             "chip_tag": chip_tag,
             "chip_score": chip_score,
             "tech_score": tech_score,
+            "fund_score": 0,
+            "news_score": 0,
             "base_score": base_score,
             "pattern": pattern_label,
             "stop_loss": stop_loss,
             "target_price": target_price,
             "target_note": target_note,
             "rr_ratio": rr_ratio,
+            "criteria_list": criteria_list,
         }
     except Exception:
         return None
 
-# ================= 3. 抓取 Google News RSS 與 Gemini API 評分 =================
+# ================= 3. 基本面評分（滿分 15：營收 YoY ＋ 近四季 EPS > 0） =================
+def evaluate_fundamentals(candidates):
+    for c in candidates:
+        f_score = 0
+        try:
+            t_info = yf.Ticker(c["yf_ticker"]).info or {}
+            eps = t_info.get("trailingEps")
+            rev_g = t_info.get("revenueGrowth")  # 小數，如 0.25 代表 +25%
+
+            if eps is not None and eps > 0:
+                f_score += 7
+                c["criteria_list"].append(f"近四季EPS {round(eps, 2)}>0 (+7)")
+            elif eps is not None:
+                c["criteria_list"].append(f"近四季EPS {round(eps, 2)} (虧損)")
+
+            if rev_g is not None:
+                rev_pct = round(rev_g * 100, 1)
+                if rev_pct >= 20:
+                    f_score += 8
+                    c["criteria_list"].append(f"營收YoY +{rev_pct}% (+8)")
+                elif rev_pct >= 10:
+                    f_score += 5
+                    c["criteria_list"].append(f"營收YoY +{rev_pct}% (+5)")
+                elif rev_pct > 0:
+                    f_score += 3
+                    c["criteria_list"].append(f"營收YoY +{rev_pct}% (+3)")
+                else:
+                    c["criteria_list"].append(f"營收YoY {rev_pct}%")
+        except Exception:
+            pass
+        c["fund_score"] = min(15, f_score)
+    return candidates
+
+# ================= 4. 公開新聞 RSS 與 Gemini API（滿分 15：優劣勢綜整） =================
 def fetch_news_titles(stock_name, stock_code):
     query = quote(f"{stock_code} {stock_name}")
     url = f"https://news.google.com/rss/search?q={query}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
     try:
         feed = feedparser.parse(url)
-        return [entry.title for entry in feed.entries[:5]]
+        return [entry.title for entry in feed.entries[:6]]
     except Exception:
         return []
 
 def score_news_with_gemini(candidates):
     if not GEMINI_API_KEY:
         for c in candidates:
-            c["news_score"] = 10
-            c["news_summary"] = "未設定 GEMINI_API_KEY，略過 AI 新聞分析。"
+            c["news_score"] = 7
+            c["news_pros"] = "未設定 GEMINI_API_KEY，略過 AI 分析。"
+            c["news_cons"] = "無"
         return candidates
 
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -325,16 +380,17 @@ def score_news_with_gemini(candidates):
             "name": c["name"],
             "pattern": c["pattern"],
             "chip_tag": c["chip_tag"],
-            "inst_net": c["inst_net"],
             "news": titles
         })
 
     prompt = f"""
-你是台股專業波段分析師。請根據以下 {len(news_payload)} 檔股票近 7 日的新聞標題，為每檔股票評分「消息面與基本面催化（0 到 30 分）」，並用繁體中文給出 1~2 句精簡的題材與風險摘要（標註是否搭上 AI/半導體/主流族群，或有無利多出盡/負面公告風險）。
+你是台股專業波段分析師。請根據以下 {len(news_payload)} 檔股票近 7 日的公開新聞標題，進行兩件事：
+1. 給予「消息面分數（0 到 15 分）」。
+2. 用繁體中文簡要綜整該股公開新聞的「優勢（利多/題材催化）」與「劣勢（風險/利空/漲多雜音）」，各 1 句精簡說明；若新聞中無明顯風險請寫「暫無明顯負面新聞」。
 
-請嚴格回傳 JSON 陣列格式，不要包含任何 Markdown 標記或額外文字，格式如下：
+請嚴格回傳 JSON 陣列格式，不要包含 Markdown 標記或額外文字，格式如下：
 [
-  {{"code": "2330", "score": 25, "summary": "受惠先進封裝需求強勁，無明顯負面消息。"}}
+  {{"code": "2330", "score": 13, "pros": "受惠先進封裝需求強勁與營收創高。", "cons": "須留意匯率波動與地緣政治雜音。"}}
 ]
 
 資料如下：
@@ -354,49 +410,66 @@ def score_news_with_gemini(candidates):
             ai_map = {str(item["code"]): item for item in ai_results}
             for c in candidates:
                 item = ai_map.get(c["code"], {})
-                c["news_score"] = int(item.get("score", 15))
-                c["news_summary"] = item.get("summary", "無近期重大新聞。")
+                c["news_score"] = min(15, max(0, int(item.get("score", 8))))
+                c["news_pros"] = item.get("pros", "無近期重大利多新聞。")
+                c["news_cons"] = item.get("cons", "暫無明顯負面新聞。")
             return candidates
         except Exception as e:
             print(f"模型 {model_name} 失敗，嘗試下一個: {e}")
 
     for c in candidates:
-        c["news_score"] = 15
-        c["news_summary"] = "AI 分析暫時忙碌，採預設中性評分。"
+        c["news_score"] = 8
+        c["news_pros"] = "AI 分析暫時忙碌，採預設中性評分。"
+        c["news_cons"] = "請自行留意最新公告。"
     return candidates
 
-# ================= 4. 產生 HTML 與 PDF 日報 =================
+# ================= 5. 產生 HTML 與 PDF 日報 =================
 def build_html_report(top10, total_passed, taiex, market_warning, for_pdf=False):
     today_str = datetime.now().strftime("%Y-%m-%d")
     rows_html = ""
     for i, s in enumerate(top10, 1):
         cmoney_url = f"https://www.cmoney.tw/finance/f00025.aspx?s={s['code']}"
         tag_color = "#0a7d33" if s["chip_tag"] == "土洋同買" else ("#b45309" if s["chip_tag"] == "投買外賣" else "#475569")
+
+        criteria_badges = "".join(
+            f"<span style='display:inline-block;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:3px;padding:1px 4px;margin:2px 2px 0 0;font-size:9px;'>✓ {c}</span>"
+            for c in s.get("criteria_list", [])
+        )
+
         rows_html += f"""
-        <tr style="border-bottom:1px solid #e5e7eb;">
-            <td style="padding:10px 6px;text-align:center;font-weight:bold;">{i}</td>
-            <td style="padding:10px 8px;">
-                <a href="{cmoney_url}" target="_blank" style="color:#1a73e8;text-decoration:none;font-weight:bold;font-size:13px;">
+        <tr style="border-bottom:1px solid #e5e7eb;page-break-inside:avoid;">
+            <td style="padding:9px 4px;text-align:center;font-weight:bold;vertical-align:top;">{i}</td>
+            <td style="padding:9px 6px;vertical-align:top;">
+                <a href="{cmoney_url}" target="_blank" style="color:#1a73e8;text-decoration:none;font-weight:bold;font-size:12px;">
                     {s['code']} {s['name']}
                 </a>
-                <span style="font-size:10px;color:#666;">[{s['market']}]</span><br>
-                <span style="font-size:11px;color:#444;">{s['pattern']}</span>
+                <span style="font-size:9px;color:#666;">[{s['market']}]</span><br>
+                <span style="font-size:10px;color:#444;">{s['pattern']}</span>
             </td>
-            <td style="padding:10px 6px;text-align:center;font-weight:bold;color:#c2410c;font-size:14px;">{s['total_score']} 分</td>
-            <td style="padding:10px 8px;font-size:11.5px;line-height:1.5;">
+            <td style="padding:9px 4px;text-align:center;vertical-align:top;">
+                <span style="font-weight:bold;color:#c2410c;font-size:13.5px;">{s['total_score']}</span><br>
+                <span style="font-size:8.5px;color:#666;line-height:1.25;">
+                    籌{s['chip_score']} 技{s['tech_score']}<br>基{s['fund_score']} 消{s['news_score']}
+                </span>
+            </td>
+            <td style="padding:9px 6px;font-size:10.5px;line-height:1.45;vertical-align:top;">
                 現價: <b>{s['close']}</b><br>
                 防守: <b>{s['stop_loss']}</b><br>
                 停利: <b>{s['target_price']}</b><br>
-                <span style="font-size:10px;color:#666;">({s['target_note']})</span>
+                <span style="font-size:9px;color:#666;">({s['target_note']})</span>
             </td>
-            <td style="padding:10px 6px;text-align:center;font-weight:bold;color:#0a7d33;">{s['rr_ratio']}</td>
-            <td style="padding:10px 8px;font-size:11.5px;line-height:1.5;">
+            <td style="padding:9px 4px;text-align:center;font-weight:bold;color:#0a7d33;vertical-align:top;">{s['rr_ratio']}</td>
+            <td style="padding:9px 6px;font-size:10px;line-height:1.45;vertical-align:top;">
                 <span style="color:{tag_color};font-weight:bold;">[{s['chip_tag']}]</span><br>
-                三大法人: <b>{s['inst_net']}</b> 張 ({s['inst_ratio']}%)<br>
-                投信: <b>{s['trust_net']}</b> 張 / 外資: <b>{s['foreign_net']}</b> 張<br>
+                三大: <b>{s['inst_net']}</b>張 ({s['inst_ratio']}%)<br>
+                投: <b>{s['trust_net']}</b> / 外: <b>{s['foreign_net']}</b><br>
                 月線乖離: {s['bias20']}%
             </td>
-            <td style="padding:10px 8px;font-size:11.5px;color:#333;line-height:1.45;">{s['news_summary']}</td>
+            <td style="padding:9px 6px;font-size:10px;color:#333;line-height:1.4;vertical-align:top;">
+                <div style="margin-bottom:3px;"><b style="color:#0a7d33;">▲ 優勢：</b>{s.get('news_pros', '')}</div>
+                <div style="margin-bottom:5px;"><b style="color:#b91c1c;">▼ 劣勢：</b>{s.get('news_cons', '')}</div>
+                <div>{criteria_badges}</div>
+            </td>
         </tr>
         """
 
@@ -405,7 +478,7 @@ def build_html_report(top10, total_passed, taiex, market_warning, for_pdf=False)
         sign = "+" if taiex["chg"] >= 0 else ""
         t_color = "#0a7d33" if taiex["above_ma20"] else "#c0392b"
         taiex_html = f"""
-        <div style="background:#fff3e6;border-left:5px solid #f59e0b;padding:10px 14px;margin-bottom:14px;font-size:12.5px;">
+        <div style="background:#fff3e6;border-left:5px solid #f59e0b;padding:8px 12px;margin-bottom:10px;font-size:11px;">
             <b>大盤溫度計（加權指數）</b>：收盤 <b>{taiex['close']}</b>（{sign}{taiex['chg']} / {sign}{taiex['chg_pct']}%）
             ｜ 20MA 月線：<b>{taiex['ma20']}</b>
             ｜ 位階：<span style="color:{t_color};font-weight:bold;">{taiex['status']}</span>
@@ -416,12 +489,12 @@ def build_html_report(top10, total_passed, taiex, market_warning, for_pdf=False)
     warning_html = ""
     if market_warning:
         warning_html = f"""
-        <div style="background:#fee2e2;border-left:5px solid #dc2626;padding:10px 14px;margin-bottom:14px;font-size:12.5px;color:#991b1b;">
+        <div style="background:#fee2e2;border-left:5px solid #dc2626;padding:8px 12px;margin-bottom:10px;font-size:11px;color:#991b1b;">
             <b>{market_warning}</b>
         </div>
         """
 
-    page_css = "@page { size: A4 landscape; margin: 12mm; }" if for_pdf else ""
+    page_css = "@page { size: A4 landscape; margin: 10mm; }" if for_pdf else ""
     body_font = "font-family:'Noto Sans CJK TC','Microsoft JhengHei',Arial,sans-serif;"
 
     return f"""
@@ -430,37 +503,37 @@ def build_html_report(top10, total_passed, taiex, market_warning, for_pdf=False)
         <meta charset="utf-8">
         <style>
             {page_css}
-            body {{ {body_font} color:#222; line-height:1.45; margin:0; }}
-            table {{ width:100%; border-collapse:collapse; font-size:12px; }}
-            th {{ background:#ffedd5; color:#7c2d12; padding:8px 6px; border-bottom:2px solid #fdba74; text-align:left; }}
+            body {{ {body_font} color:#222; line-height:1.4; margin:0; }}
+            table {{ width:100%; border-collapse:collapse; font-size:10.5px; }}
+            th {{ background:#ffedd5; color:#7c2d12; padding:7px 5px; border-bottom:2px solid #fdba74; text-align:left; }}
         </style>
     </head>
     <body>
-        <h2 style="background:#ffedd5;color:#9a3412;padding:10px 14px;border-left:6px solid #ea580c;margin:0 0 12px 0;font-size:18px;">
+        <h2 style="background:#ffedd5;color:#9a3412;padding:9px 14px;border-left:6px solid #ea580c;margin:0 0 10px 0;font-size:16.5px;">
             每日台股波段 Top 10 觀察清單 ({today_str})
         </h2>
         {taiex_html}
         {warning_html}
-        <p style="font-size:11.5px;color:#555;margin:0 0 10px 0;">
-            篩選條件：站上 20MA、流動性合格、乖離未過熱，且<b>強制排除預估風報比 &lt; 2.0</b> 之標的。點擊藍色股票名稱可直接跳轉籌碼 K 線檢視分點與線圖。
+        <p style="font-size:10px;color:#555;margin:0 0 8px 0;">
+            總分滿分 100 分（<b>籌碼 40＋技術 30＋基本 15＋消息 15</b>），並強制排除預估風報比 &lt; 2.0 之標的。右側完整列出公開新聞優劣勢綜整與該股陸續通過的篩選條件。
         </p>
         <table>
             <thead>
                 <tr>
-                    <th style="text-align:center;width:4%;">排名</th>
-                    <th style="width:15%;">股票 / 型態</th>
-                    <th style="text-align:center;width:6%;">總分</th>
-                    <th style="width:13%;">關鍵價位參考</th>
-                    <th style="text-align:center;width:6%;">風報比</th>
-                    <th style="width:24%;">籌碼（法人／投信／外資）與均線</th>
-                    <th style="width:32%;">AI 消息面與風險摘要</th>
+                    <th style="text-align:center;width:4%;">名次</th>
+                    <th style="width:13%;">股票 / 型態</th>
+                    <th style="text-align:center;width:7%;">總分/拆解</th>
+                    <th style="width:11%;">關鍵價位參考</th>
+                    <th style="text-align:center;width:5%;">風報比</th>
+                    <th style="width:18%;">籌碼與均線</th>
+                    <th style="width:42%;">公開新聞優劣勢綜整 ＆ 通過條件明細</th>
                 </tr>
             </thead>
             <tbody>
                 {rows_html}
             </tbody>
         </table>
-        <p style="font-size:10.5px;color:#777;margin-top:14px;">
+        <p style="font-size:9.5px;color:#777;margin-top:12px;">
             ※ 本報告為自動化量化篩選工具產出，僅供個人研究參考，不構成任何投資建議。進場前請務必確認盤勢與自身停損紀律。
         </p>
     </body>
@@ -518,9 +591,10 @@ def main():
     candidates = passed[:20]
 
     if candidates:
+        candidates = evaluate_fundamentals(candidates)
         candidates = score_news_with_gemini(candidates)
         for c in candidates:
-            c["total_score"] = c["base_score"] + c.get("news_score", 0)
+            c["total_score"] = c["chip_score"] + c["tech_score"] + c["fund_score"] + c["news_score"]
         candidates.sort(key=lambda x: (x["total_score"], x["rr_ratio"]), reverse=True)
 
     top10 = candidates[:10]
