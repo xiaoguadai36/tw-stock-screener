@@ -14,13 +14,13 @@ from urllib.parse import quote
 from google import genai
 
 # ================= 設定區（從 GitHub Secrets 讀取） =================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GMAIL_USER = os.environ.get("GMAIL_USER", "")
-GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
-RECIPIENT_EMAIL = os.environ.get("RECIPIENT_EMAIL", GMAIL_USER)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GMAIL_USER = os.environ.get("GMAIL_USER", "").strip()
+GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+RECIPIENT_EMAIL = os.environ.get("RECIPIENT_EMAIL", GMAIL_USER).strip()
 
-# Gemini 模型輪替（避免單一模型塞車或額度限制）
-GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
+# 更新為最新可用的 Gemini 模型輪替
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 # ================= 1. 抓取 TWSE / TPEx 官方當日資料 =================
 def fetch_twse_daily():
@@ -30,7 +30,7 @@ def fetch_twse_daily():
     
     stocks = {}
     try:
-        r = requests.get(url_price, timeout=15)
+        r = requests.get(url_price, timeout=30)
         for item in r.json():
             code = item.get("Code", "").strip()
             name = item.get("Name", "").strip()
@@ -42,7 +42,7 @@ def fetch_twse_daily():
                 turnover = float(str(item.get("TradeValue", "0")).replace(",", ""))
             except ValueError:
                 continue
-            if close_p > 10:  # 第一層：排除 10 元以下
+            if close_p > 10:
                 stocks[code] = {
                     "code": code,
                     "name": name,
@@ -59,7 +59,7 @@ def fetch_twse_daily():
         print(f"TWSE 股價抓取失敗: {e}")
 
     try:
-        r_inst = requests.get(url_inst, timeout=15)
+        r_inst = requests.get(url_inst, timeout=30)
         data = r_inst.json().get("data", [])
         for row in data:
             code = str(row[0]).strip()
@@ -84,7 +84,7 @@ def fetch_tpex_daily():
     url_price = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
     stocks = {}
     try:
-        r = requests.get(url_price, timeout=15)
+        r = requests.get(url_price, timeout=30)
         for item in r.json():
             code = item.get("SecuritiesCompanyCode", "").strip()
             name = item.get("CompanyName", "").strip()
@@ -127,7 +127,7 @@ def analyze_stock(info):
         high = df["High"]
         low = df["Low"]
         open_p = df["Open"]
-        vol = df["Volume"] / 1000.0  # 轉為張數
+        vol = df["Volume"] / 1000.0
 
         curr_close = float(close.iloc[-1])
         curr_open = float(open_p.iloc[-1])
@@ -145,17 +145,17 @@ def analyze_stock(info):
         # --- 第一層：防雷硬門檻 ---
         if curr_close <= 10:
             return None
-        if not (vol_ma5 > 300 or turnover_ma5 > 30_000_000):  # 零股雙條件流動性
+        if not (vol_ma5 > 300 or turnover_ma5 > 30_000_000):
             return None
-        if curr_close <= ma20:  # 站穩月線底線
+        if curr_close <= ma20:
             return None
 
         bias20 = (curr_close - ma20) / ma20 * 100
         bias60 = (curr_close - ma60) / ma60 * 100
-        if bias20 >= 15 or bias60 >= 30:  # 防追高乖離率
+        if bias20 >= 15 or bias60 >= 30:
             return None
 
-        # --- 籌碼面初步評分 (滿分 40，先以官方三大法人佔成交量比計算) ---
+        # --- 籌碼面初步評分 ---
         inst_net = info["inst_net"]
         trust_net = info["trust_net"]
         foreign_net = info["foreign_net"]
@@ -176,13 +176,12 @@ def analyze_stock(info):
             chip_score += 10
         elif trust_net > 0:
             chip_score += 5
-        # 外資與投信明顯對作且三大法人淨賣超 -> 不給額外加分
         if trust_net > 0 and foreign_net < 0 and inst_net < 0:
             chip_score = max(0, chip_score - 5)
 
         chip_score = min(40, chip_score)
 
-        # --- 技術面評分 (滿分 30) ---
+        # --- 技術面評分 ---
         tech_score = 0
         ma20_slope = (ma20 - ma20_prev5) / ma20_prev5 * 100
         if ma5 > ma10 > ma20:
@@ -190,7 +189,6 @@ def analyze_stock(info):
         if ma20_slope > 1.0:
             tech_score += 5
 
-        # 布林通道計算
         std20 = float(close.rolling(20).std().iloc[-1])
         bb_upper = ma20 + 2 * std20
         bb_width = (4 * std20) / ma20 * 100
@@ -201,16 +199,13 @@ def analyze_stock(info):
         high_20d = float(high.iloc[-21:-1].max())
         pattern_label = "盤整偏多"
 
-        # A 型：突破發動型（布林開口/突破20日高點＋帶量＋月線乖離不大）
         if curr_vol > vol_ma5 * 1.5 and (curr_close > high_20d or (curr_close >= bb_upper and bb_width > prev_bb_width)) and bias20 < 10:
             tech_score += 15
             pattern_label = "🚀 突破發動（小哥布林開口）"
-        # B 型：強勢回測型（量縮回測 10MA/20MA 不破收紅 K）
         elif curr_vol < vol_ma5 and (curr_low <= ma10 * 1.01 or curr_low <= ma20 * 1.02) and curr_close >= curr_open and curr_close > ma20:
             tech_score += 15
             pattern_label = "🛡️ 強勢回測（均線支撐）"
 
-        # 乖離率安全加分 (5 分)
         if 0 <= bias20 <= 6:
             tech_score += 5
         elif 6 < bias20 <= 10:
@@ -229,7 +224,6 @@ def analyze_stock(info):
             target_price = round(high_60d, 2)
             target_note = "近60日前高壓力"
         else:
-            # 創高無壓力時以等幅空間估算 15%
             target_price = round(curr_close * 1.15, 2)
             target_note = "創高波段目標(+15%)"
 
@@ -237,7 +231,6 @@ def analyze_stock(info):
         reward = target_price - curr_close
         rr_ratio = round(reward / risk, 2) if risk > 0 else 0
 
-        # 基礎總分 (滿分 70，剩下 30 分為基本面 15 + 消息面 15)
         base_score = chip_score + tech_score
 
         return {
@@ -415,7 +408,9 @@ def send_email(subject, html_body):
     msg["To"] = RECIPIENT_EMAIL
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+    # 改用 STARTTLS (587) 提升與 Gmail 連線穩定度
+    with smtplib.SMTP("smtp.gmail.com", 587) as server:
+        server.starttls()
         server.login(GMAIL_USER, GMAIL_APP_PASSWORD)
         server.sendmail(GMAIL_USER, RECIPIENT_EMAIL, msg.as_string())
     print("Email 寄送成功！")
@@ -428,7 +423,6 @@ def main():
     stocks.update(tpex_stocks)
     print(f"初步取得 {len(stocks)} 檔超過 10 元之上市櫃股票")
 
-    # 為了節省執行時間，優先挑出有成交量且法人偏多或成交額高的前 250 檔進行 yfinance 歷史 K 線掃描
     sorted_initial = sorted(
         stocks.values(),
         key=lambda x: (x["inst_net"] > 0, x["turnover"]),
@@ -446,12 +440,10 @@ def main():
     total_passed = len(passed)
     print(f"第一層合格總數: {total_passed} 檔")
 
-    # 市場溫度計警示
     market_warning = ""
     if total_passed < 15:
         market_warning = "⚠️ 今日符合多頭條件的股票極少，代表盤勢偏弱，建議提高現金比重、多看少做！"
 
-    # 取基礎分數前 20 檔進入 AI 消息面分析
     passed.sort(key=lambda x: x["base_score"], reverse=True)
     candidates = passed[:20]
 
